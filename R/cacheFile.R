@@ -723,28 +723,115 @@ track_file <- function(path, cache_dir = NULL) {
   return(x)
 }
 
-#' Scan AST for Dependencies
+#' Functions whose first argument names a file or directory
 #' @keywords internal
-.scan_ast_deps <- function(expr) {
+.PATH_TARGET_FNS <- c("list.files", "list.dirs", "readRDS", "read.csv",
+                      "read.table", "readLines", "scan", "file", "read_csv",
+                      "read_tsv", "read_delim", "fread", "read.delim",
+                      "source", "load")
+
+#' Scan an AST for package, option and path dependencies
+#'
+#' Walks \code{expr}, and — when \code{envir} is available — follows calls into
+#' user-defined functions so that a package, \code{getOption()} call or file
+#' path used one or more levels below the cached function is still recorded.
+#' Functions belonging to a package namespace are not descended into; the
+#' package version covers them.
+#'
+#' @param expr A function, or an expression plus the \code{envir} it lives in.
+#' @param envir Environment used to resolve called functions. Taken from
+#'   \code{expr} when it is a function.
+#' @param max_depth How many call levels below \code{expr} to follow.
+#' @keywords internal
+.collect_ast_deps <- function(expr, envir = NULL,
+                              max_depth = getOption("cacheR.scan_depth", 5L),
+                              .visited = NULL) {
+  if (is.function(expr)) {
+    if (is.null(envir)) envir <- environment(.unwrap_cached(expr))
+    expr <- body(.unwrap_cached(expr))
+  }
+
   pkgs <- character(); opts <- character()
+  literals <- character(); symbols <- character()
+  seen_names <- character()
+
   walker <- function(e) {
-    if (is.call(e)) {
-      fn_name <- tryCatch(as.character(e[[1]]), error = function(z) "")
-      if (length(fn_name) == 1 && fn_name %in% c("library", "require", "requireNamespace")) {
-        if (length(e) >= 2) {
-          arg <- e[[2]]
-          if (is.character(arg)) pkgs <<- c(pkgs, arg)
-          else if (is.symbol(arg)) pkgs <<- c(pkgs, as.character(arg))
-        }
-      }
-      if (length(fn_name) == 1 && fn_name == "getOption") {
-        if (length(e) >= 2 && is.character(e[[2]])) opts <<- c(opts, e[[2]])
-      }
-      lapply(e, walker)
+    if (is.symbol(e)) {
+      seen_names <<- c(seen_names, as.character(e))
+      return(invisible(NULL))
     }
+    if (!is.call(e)) return(invisible(NULL))
+
+    head <- e[[1]]
+    fn_name <- ""
+    if (is.symbol(head)) {
+      fn_name <- as.character(head)
+    } else if (is.call(head) && length(head) == 3L &&
+               is.symbol(head[[1]]) &&
+               as.character(head[[1]]) %in% c("::", ":::")) {
+      # pkg::fn() / pkg:::fn() is a genuine package dependency
+      pkgs <<- c(pkgs, as.character(head[[2]]))
+      fn_name <- as.character(head[[3]])
+    }
+
+    if (nzchar(fn_name)) {
+      if (fn_name %in% c("library", "require", "requireNamespace") &&
+          length(e) >= 2) {
+        arg <- e[[2]]
+        if (is.character(arg)) pkgs <<- c(pkgs, arg)
+        else if (is.symbol(arg)) pkgs <<- c(pkgs, as.character(arg))
+      }
+      if (fn_name == "getOption" && length(e) >= 2 && is.character(e[[2]])) {
+        opts <<- c(opts, e[[2]])
+      }
+      if (fn_name %in% .PATH_TARGET_FNS && length(e) >= 2) {
+        arg <- e[[2]]
+        if (is.character(arg)) literals <<- c(literals, arg)
+        else if (is.symbol(arg)) symbols <<- c(symbols, as.character(arg))
+      }
+    }
+    lapply(e, walker)
   }
   walker(expr)
-  list(pkgs = unique(pkgs), opts = unique(opts))
+
+  # Follow calls into user-defined functions.
+  if (is.environment(envir) && max_depth > 0L) {
+    for (nm in unique(seen_names)) {
+      val <- tryCatch(
+        if (exists(nm, envir = envir, inherits = TRUE)) {
+          get(nm, envir = envir, inherits = TRUE)
+        } else NULL,
+        error = function(e) NULL)
+      if (!is.function(val)) next
+      val <- .unwrap_cached(val)
+      callee_env <- environment(val)
+      if (is.null(callee_env)) next                       # primitive
+      pkg_name <- environmentName(callee_env)
+      # Package functions are covered by their package version; do not descend.
+      if (nzchar(pkg_name) && pkg_name != "R_GlobalEnv") next
+
+      id <- digest::digest(list(formals(val), body(val)), algo = "xxhash64")
+      if (id %in% .visited) next
+      sub <- tryCatch(
+        .collect_ast_deps(val, envir = callee_env,
+                          max_depth = max_depth - 1L,
+                          .visited = c(.visited, id)),
+        error = function(e) NULL)
+      if (is.null(sub)) next
+      pkgs <- c(pkgs, sub$pkgs); opts <- c(opts, sub$opts)
+      literals <- c(literals, sub$literals); symbols <- c(symbols, sub$symbols)
+    }
+  }
+
+  list(pkgs = unique(pkgs), opts = unique(opts),
+       literals = unique(literals), symbols = unique(symbols))
+}
+
+#' Scan AST for Dependencies
+#' @keywords internal
+.scan_ast_deps <- function(expr, envir = NULL) {
+  res <- .collect_ast_deps(expr, envir = envir)
+  list(pkgs = res$pkgs, opts = res$opts)
 }
 
 #' Get Package Versions
@@ -756,31 +843,9 @@ track_file <- function(path, cache_dir = NULL) {
 
 #' Scan function AST for path-like function calls
 #' @keywords internal
-.find_path_specs <- function(expr) {
-  target_fns <- c("list.files", "list.dirs", "readRDS", "read.csv",
-                  "read.table", "readLines", "scan", "file", "read_csv",
-                  "read_tsv", "read_delim", "fread", "read.delim",
-                  "source", "load")
-  literals <- character()
-  symbols  <- character()
-  walker <- function(e) {
-    if (is.call(e)) {
-      fn_name <- tryCatch(as.character(e[[1]]), error = function(z) "")
-      # handle namespaced calls like readr::read_csv
-      if (length(fn_name) > 1) fn_name <- fn_name[length(fn_name)]
-      if (length(fn_name) == 1 && fn_name %in% target_fns && length(e) >= 2) {
-        arg <- e[[2]]
-        if (is.character(arg)) {
-          literals <<- c(literals, arg)
-        } else if (is.symbol(arg)) {
-          symbols <<- c(symbols, as.character(arg))
-        }
-      }
-      lapply(e, walker)
-    }
-  }
-  walker(expr)
-  list(literals = unique(literals), symbols = unique(symbols))
+.find_path_specs <- function(expr, envir = NULL) {
+  res <- .collect_ast_deps(expr, envir = envir)
+  list(literals = res$literals, symbols = res$symbols)
 }
 
 #' Robust Path Hashing
@@ -852,8 +917,17 @@ track_file <- function(path, cache_dir = NULL) {
     return(digest::digest(environment(fun)))
   }
 
-  # Cycle detection: track visited function identities
-  fun_id <- paste(capture.output(print.default(fun)), collapse = "\n")
+  # See through cacheR wrappers: a nested cached call must contribute the
+  # user's function, not cacheR's generic wrapper (which is identical for
+  # every cached function and so would make the hash blind to the callee).
+  fun <- .unwrap_cached(fun)
+
+  # Cycle detection: track visited function identities.
+  # useSource = FALSE is required, not cosmetic: R's closure printer evaluates
+  # a `srcref` attribute that is not a genuine srcref, so printing with
+  # useSource = TRUE can raise an error rather than return text.
+  fun_id <- paste(capture.output(print.default(fun, useSource = FALSE)),
+                  collapse = "\n")
   fun_id <- digest::digest(fun_id, algo = "xxhash64")
   if (fun_id %in% .visited) return("CYCLE")
   .visited <- c(.visited, fun_id)
@@ -868,6 +942,7 @@ track_file <- function(path, cache_dir = NULL) {
       val <- tryCatch(get(var, envir = env, inherits = TRUE), error = function(e) NULL)
       if (is.null(val)) next
       if (is.function(val)) {
+        val <- .unwrap_cached(val)
         fun_env <- environment(val)
         if (is.null(fun_env)) next  # primitive — skip
         pkg_name <- environmentName(fun_env)
@@ -880,7 +955,19 @@ track_file <- function(path, cache_dir = NULL) {
             formals = formals(val),
             env_hash = .get_scoped_env_hash(val, .visited = .visited)
           ),
-          error = function(e) digest::digest(deparse(body(val)))
+          # Degraded fallback: the returned hash covers this function's own
+          # code but NOT what it in turn depends on, so a change beneath it
+          # will not invalidate the cache. Warn rather than fail silently —
+          # a silent fallback here is a guaranteed stale hit.
+          error = function(e) {
+            warning(sprintf(
+              paste0("cacheR: could not hash the scope of '%s' (%s); its own ",
+                     "dependencies are NOT tracked and changes beneath it may ",
+                     "not invalidate the cache."),
+              var, conditionMessage(e)), call. = FALSE)
+            list(body = body(val), formals = formals(val),
+                 env_hash = "UNHASHABLE_SCOPE")
+          }
         )
       } else {
         captured_globals[[var]] <- val
@@ -1006,8 +1093,12 @@ cacheFile <- function(cache_dir       = NULL,
 
     # Sync Graph from disk on init
     cacheTree_sync(cache_dir)
-    ast_deps <- .scan_ast_deps(body(f))
-    ast_path_specs <- .find_path_specs(body(f))
+    # Scan f's body AND the user functions it calls (see .collect_ast_deps),
+    # so packages, options and literal paths used below f are tracked too.
+    ast_scan <- .collect_ast_deps(f)
+    ast_deps <- list(pkgs = ast_scan$pkgs, opts = ast_scan$opts)
+    ast_path_specs <- list(literals = ast_scan$literals,
+                           symbols  = ast_scan$symbols)
 
     # The actual wrapped function
     wrapper <- function(..., .load = TRUE, .force = FALSE, .skip_save = FALSE) {
@@ -1301,7 +1392,28 @@ cacheFile <- function(cache_dir       = NULL,
       if (dat_invisible) invisible(dat) else dat
     }
     
+    # Tag the wrapper with the function it wraps. .get_scoped_env_hash() and the
+    # AST scanners use this to see through a nested cached call to the user's
+    # own function, instead of hashing/scanning cacheR's generic wrapper.
+    attr(wrapper, "cacheR_target") <- f
+
     return(wrapper)
+}
+
+#' Peel cacheR wrappers off a function
+#'
+#' Returns the innermost user function behind any stack of cacheR decorators.
+#' Non-decorated functions are returned unchanged.
+#' @keywords internal
+.unwrap_cached <- function(val, max_depth = 20L) {
+  depth <- 0L
+  repeat {
+    target <- attr(val, "cacheR_target", exact = TRUE)
+    if (is.null(target) || !is.function(target)) return(val)
+    depth <- depth + 1L
+    if (depth > max_depth) return(val)
+    val <- target
+  }
 }
 
 # -------------------------------------------------------------------------

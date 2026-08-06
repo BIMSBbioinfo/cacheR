@@ -1,27 +1,12 @@
 # ----------------------------------------------------------------- #
-# Regression tests for two known invalidation defects.
+# Regression tests for two invalidation defects, both now fixed.
 #
-# These tests assert the CORRECT behaviour, so they currently FAIL. They are
-# skipped by default to keep CI green; run them with:
-#
-#     CACHER_TEST_KNOWN_DEFECTS=true Rscript -e 'devtools::test()'
-#
-# When a defect is fixed, delete its skip_known_defect() call so the test
-# becomes a permanent regression guard.
-#
-# Both defects were found by a systematic perturbation study: sixteen classes
-# of change (arguments, defaults, function bodies, globals, helpers at one and
-# two hops, file contents, directory membership, package versions, environment
-# variables, R options, explicit dependencies) applied to a five-node pipeline,
-# scoring which nodes re-executed against which nodes needed to.
+# Both were found by a systematic perturbation study: sixteen classes of change
+# (arguments, defaults, function bodies, globals, helpers at one and two hops,
+# file contents, directory membership, package versions, environment variables,
+# R options, explicit dependencies) applied to a five-node pipeline, scoring
+# which nodes re-executed against which nodes needed to.
 # ----------------------------------------------------------------- #
-
-skip_known_defect <- function(id) {
-  if (!identical(Sys.getenv("CACHER_TEST_KNOWN_DEFECTS"), "true")) {
-    skip(paste0("known defect ", id,
-                " — unfixed; set CACHER_TEST_KNOWN_DEFECTS=true to run"))
-  }
-}
 
 # Build a function with srcrefs stripped — i.e. as `Rscript` parses code.
 #
@@ -37,44 +22,48 @@ fn <- function(src, envir) {
 
 
 # ================================================================== #
-# DEFECT A — the closure-hash chain breaks at every nested cached call,
-#            but ONLY when srcrefs are absent
+# DEFECT A (fixed) — the closure-hash chain broke at every nested cached call,
+#                    but ONLY when srcrefs were absent
 #
-# .get_scoped_env_hash() walks the globals a function references and recurses
-# into any it finds. When the referenced global is itself a cacheR-decorated
-# function, the recursive call errors. That error is caught by the tryCatch in
-# .get_scoped_env_hash(), whose fallback is digest(deparse(body(val))) — and
-# for a decorated function body(val) is cacheR's *generic wrapper*. That
-# fallback still distinguishes two different cached functions, so it is not
-# constant outright — but it is blind to any CHANGE beneath an already-created
-# decorated function, which is what invalidation requires.
+# Cause, in three steps:
 #
-# The hash chain therefore terminates at the first nested cached call, and the
-# user silently receives a stale result. This is the composition pattern the
+#   1. prettify() stored body(original) in the wrapper's `srcref` attribute
+#      whenever the original had no srcref (keep.source = FALSE, the default
+#      under Rscript).
+#   2. R's closure printer EVALUATES a `srcref` attribute that is not a real
+#      srcref object. So print.default(<decorated fn>) raised
+#      `could not find function "h"` — i.e. decorated functions were not even
+#      printable under Rscript.
+#   3. .get_scoped_env_hash() derived its cycle-detection id from
+#      print.default(fun). That error was swallowed by its tryCatch, whose
+#      fallback hashed cacheR's generic wrapper body — blind to any change
+#      beneath an already-created decorated function.
+#
+# The hash chain therefore terminated at the first nested cached call and the
+# user silently received a stale result, in the composition pattern the
 # package's own vignettes use.
 #
 # ---- WHY THIS WAS NEVER CAUGHT -----------------------------------------
 # keep.source is TRUE by default in interactive R and FALSE by default under
-# Rscript. With srcrefs retained, a decorated function's body carries the
-# ORIGINAL source text, so the "constant" fallback hash accidentally varies
-# with the wrapped function and invalidation appears to work:
+# Rscript. With srcrefs retained, step 1 never fires, so the chain held:
 #
 #   srcrefs kept     ->  outer() == 202   correct
 #   srcrefs stripped ->  outer() ==   4   STALE
 #
-# testthat keeps srcrefs, so the existing suite runs in the safe regime. So
-# does the REPL, and so do knitted vignettes. The failing regime is
+# testthat keeps srcrefs, so the existing suite ran entirely in the safe
+# regime. So does the REPL, and so do knitted vignettes. The failing regime was
 # `Rscript pipeline.R` — which is how production analyses actually run.
-# A cache whose correctness depends on whether srcrefs were retained is broken
-# regardless of which default one considers canonical.
+#
+# Fixed by: keeping non-srcrefs out of the `srcref` attribute (decorate.R),
+# passing useSource = FALSE when deriving the cycle id, unwrapping decorated
+# functions before hashing them, and warning instead of silently degrading when
+# a scope cannot be hashed.
 #
 # Note test-recursive-deps.R already covers helper changes below a SINGLE
-# cached function, and passes. The defect is specific to nesting.
+# cached function, and always passed. The defect was specific to nesting.
 # ================================================================== #
 
 test_that("a change below a nested cached function invalidates the outer one", {
-  skip_known_defect("A")
-
   cache_dir <- file.path(tempdir(), "defect_a_nested")
   unlink(cache_dir, recursive = TRUE)
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
@@ -96,17 +85,15 @@ test_that("a change below a nested cached function invalidates the outer one", {
   env$h <- fn("function(x) x + 100", env)
   environment(env$h) <- env
 
-  expect_equal(env$inner(1), 101)   # passes today: single-level tracking works
-  expect_equal(env$outer(1), 202)   # FAILS today: returns the stale 4
+  expect_equal(env$inner(1), 101)   # single-level tracking always worked
+  expect_equal(env$outer(1), 202)   # the regression guard: was a stale 4
 })
 
 
 test_that("cache correctness does not depend on whether srcrefs are kept", {
-  skip_known_defect("A")
-
   # The sharpest statement of defect A: identical code, cache and inputs,
   # differing only in whether R retained srcrefs, must not yield different
-  # values. Today this is 202 with srcrefs and 4 without.
+  # values. Before the fix this was 202 with srcrefs and 4 without.
   run_once <- function(keep, tag) {
     cache_dir <- file.path(tempdir(), tag)
     unlink(cache_dir, recursive = TRUE)
@@ -136,8 +123,6 @@ test_that("cache correctness does not depend on whether srcrefs are kept", {
 
 
 test_that(".get_scoped_env_hash() does not error on a decorated function", {
-  skip_known_defect("A")
-
   cache_dir <- file.path(tempdir(), "defect_a_hash_error")
   unlink(cache_dir, recursive = TRUE)
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
@@ -151,48 +136,47 @@ test_that(".get_scoped_env_hash() does not error on a decorated function", {
 
   cached <- cacheFile(cache_dir) %@% env$f
 
-  # The proximate cause of defect A: the recursion cannot hash a decorated
-  # function, so any caller of one degrades to a constant.
+  # The proximate cause of defect A: the recursion could not hash a decorated
+  # function, so any caller of one degraded to the wrapper body.
   expect_no_error(.get_scoped_env_hash(cached))
 })
 
 
 # ================================================================== #
-# DEFECT B — the AST scan only examines the cached function's own body
+# DEFECT B (fixed) — the AST scan only examined the cached function's own body
 #
-# .scan_ast_deps() and .find_path_specs() run once at decoration time over
-# body(f). They therefore see only what the cached function's own body
-# references, not what the functions it calls reference. A cached function
-# whose body is `helper(x)` records no package dependency, no getOption() use
-# and no file path from inside `helper`.
+# .scan_ast_deps() and .find_path_specs() ran once at decoration time over
+# body(f) alone. They therefore saw only what the cached function's own body
+# referenced, not what the functions it calls reference: a cached function
+# whose body is `helper(x)` recorded no package dependency, no getOption() use
+# and no file path from inside `helper`. `pkg::fn()` was not detected at any
+# depth, since only library()/require() calls were matched.
 #
-# Unlike defect A this does not depend on srcrefs — it fails in every regime.
+# Unlike defect A this did not depend on srcrefs — it failed in every regime.
 #
-# The README already documents that cacheR stops at package boundaries. It does
-# not document that it also stops at the first call boundary *within* user
-# code, which is what these tests pin down.
+# Fixed by .collect_ast_deps(), which follows calls into user-defined functions
+# (bounded by getOption("cacheR.scan_depth", 5), cycle-protected) and records
+# pkg::fn / pkg:::fn. Package functions are still not descended into — their
+# version covers them — so cacheR continues to stop at package boundaries.
 # ================================================================== #
 
 test_that("a package used one call level down is recorded as a dependency", {
-  skip_known_defect("B")
-
   env <- new.env()
   env$helper <- fn("function(x) stats::median(x)", env)
   env$f      <- fn("function(x) helper(x)",        env)
   environment(env$helper) <- env
   environment(env$f) <- env
 
-  deps <- .scan_ast_deps(body(env$f))
+  # Pass the function, not a bare AST: resolving `helper` needs its environment.
+  deps <- .scan_ast_deps(env$f)
 
   # `stats` is genuinely a dependency of this computation: upgrading it could
-  # change the result. Today the scan sees only `helper(x)` and finds nothing.
+  # change the result. Before the fix the scan saw only `helper(x)`.
   expect_true("stats" %in% deps$pkgs)
 })
 
 
 test_that("an R option read one call level down invalidates the cache", {
-  skip_known_defect("B")
-
   cache_dir <- file.path(tempdir(), "defect_b_option")
   unlink(cache_dir, recursive = TRUE)
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
@@ -213,7 +197,7 @@ test_that("an R option read one call level down invalidates the cache", {
   expect_equal(cached(2), 2)
 
   options(cacheR.test.mult = 10)
-  expect_equal(cached(2), 20)   # FAILS today: returns the stale 2
+  expect_equal(cached(2), 20)   # the regression guard: was a stale 2
 })
 
 

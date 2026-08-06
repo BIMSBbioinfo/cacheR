@@ -1,3 +1,52 @@
+# cacheR 1.1.0
+
+## Bug fixes (correctness)
+
+Both fixes below change cache keys, so **existing cache entries will miss once
+and be recomputed** after upgrading. This is intentional: some of those entries
+were stale.
+
+* **Nested cached functions now invalidate correctly.** When a cached function
+  called another cached function, a change below the inner one did not
+  invalidate the outer one — it silently returned a stale result. This affected
+  the composition pattern the vignettes recommend.
+
+  The cause was a three-step chain. `prettify()` stored `body(original)` in the
+  wrapper's `srcref` attribute when the original had no srcref; R's closure
+  printer *evaluates* a `srcref` attribute that is not a genuine srcref, so
+  printing a decorated function raised `could not find function ...`; and
+  `.get_scoped_env_hash()` derived its cycle-detection id by printing the
+  function, caught that error, and fell back to hashing cacheR's generic
+  wrapper body — which is blind to changes beneath an already-decorated
+  function.
+
+  Because a function only lacks a srcref when `keep.source` is `FALSE`, this
+  manifested under `Rscript` (the default there) but *not* in interactive R,
+  knitted vignettes or the test suite — correct in development, silently wrong
+  in production pipelines.
+
+  As a consequence of the same fix, **printing a decorated function no longer
+  errors** under `Rscript`, and now shows the user's function rather than
+  cacheR's wrapper.
+
+* **Dependency scanning now follows calls into your own functions.**
+  `.scan_ast_deps()` and `.find_path_specs()` previously examined only the
+  cached function's own body, so a package, `getOption()` call or literal file
+  path used inside a helper one level down was not tracked. They now descend
+  into user-defined functions, bounded by `getOption("cacheR.scan_depth", 5)`
+  and protected against cycles. Package functions are still not descended into
+  — their version covers them — so cacheR continues to stop at package
+  boundaries.
+
+* **`pkg::fun()` and `pkg:::fun()` are now detected** as package dependencies.
+  Previously only `library()` / `require()` / `requireNamespace()` calls were,
+  so a function using `dplyr::filter()` recorded no dependency on dplyr at all.
+
+* **A scope that cannot be hashed now warns** instead of silently degrading.
+  The fallback in `.get_scoped_env_hash()` previously returned a hash that
+  omitted a dependency, which guarantees a false cache hit; it now emits a
+  warning naming the variable involved.
+
 # cacheR 1.0.0
 
 ## Breaking changes

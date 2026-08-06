@@ -4,7 +4,7 @@
 \alias{.scan_ast_deps}
 \title{Scan AST for Dependencies}
 \usage{
-.scan_ast_deps(expr)
+.scan_ast_deps(expr, envir = NULL)
 }
 \description{
 Scan AST for Dependencies

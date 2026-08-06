@@ -4,7 +4,7 @@
 \alias{.find_path_specs}
 \title{Scan function AST for path-like function calls}
 \usage{
-.find_path_specs(expr)
+.find_path_specs(expr, envir = NULL)
 }
 \description{
 Scan function AST for path-like function calls
