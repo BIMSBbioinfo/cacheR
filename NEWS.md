@@ -29,6 +29,23 @@ were stale.
   errors** under `Rscript`, and now shows the user's function rather than
   cacheR's wrapper.
 
+* **A dependency declared on a nested cached function now invalidates its
+  callers.** `env_vars`, `depends_on_files`, `depends_on_vars` and `version`
+  are declarations on the wrapper rather than code, so a caller that hashed
+  only its callee's body, formals and lexical scope could not see any of them
+  change:
+
+  ```r
+  inner <- cacheFile(cd, env_vars = "OFF") %@% function(x) x + as.numeric(Sys.getenv("OFF"))
+  outer <- cacheFile(cd)                   %@% function(x) inner(x) * 10
+  # OFF=0.5 -> inner correctly gave 1.5, but outer served a stale 10
+  ```
+
+  `cacheFile()` now records its declarations on the wrapper, and the scope hash
+  realises them exactly as the declaring function does — so a caller
+  invalidates precisely when its callee would, and no more often. Functions
+  that declare nothing keep their previous hashes.
+
 * **Dependency scanning now follows calls into your own functions.**
   `.scan_ast_deps()` and `.find_path_specs()` previously examined only the
   cached function's own body, so a package, `getOption()` call or literal file

@@ -942,6 +942,10 @@ track_file <- function(path, cache_dir = NULL) {
       val <- tryCatch(get(var, envir = env, inherits = TRUE), error = function(e) NULL)
       if (is.null(val)) next
       if (is.function(val)) {
+        # Capture the callee's explicit declarations BEFORE unwrapping: they
+        # live on the wrapper, not in the function's code, so hashing body +
+        # formals + scope alone cannot see them change.
+        decl <- .cacheR_decl_state(val)
         val <- .unwrap_cached(val)
         fun_env <- environment(val)
         if (is.null(fun_env)) next  # primitive — skip
@@ -950,11 +954,12 @@ track_file <- function(path, cache_dir = NULL) {
           next
         }
         captured_globals[[var]] <- tryCatch(
-          list(
-            body = body(val),
-            formals = formals(val),
-            env_hash = .get_scoped_env_hash(val, .visited = .visited)
-          ),
+          .with_decl(
+            list(
+              body = body(val),
+              formals = formals(val),
+              env_hash = .get_scoped_env_hash(val, .visited = .visited)
+            ), decl),
           # Degraded fallback: the returned hash covers this function's own
           # code but NOT what it in turn depends on, so a change beneath it
           # will not invalidate the cache. Warn rather than fail silently —
@@ -965,8 +970,8 @@ track_file <- function(path, cache_dir = NULL) {
                      "dependencies are NOT tracked and changes beneath it may ",
                      "not invalidate the cache."),
               var, conditionMessage(e)), call. = FALSE)
-            list(body = body(val), formals = formals(val),
-                 env_hash = "UNHASHABLE_SCOPE")
+            .with_decl(list(body = body(val), formals = formals(val),
+                            env_hash = "UNHASHABLE_SCOPE"), decl)
           }
         )
       } else {
@@ -1397,6 +1402,19 @@ cacheFile <- function(cache_dir       = NULL,
     # own function, instead of hashing/scanning cacheR's generic wrapper.
     attr(wrapper, "cacheR_target") <- f
 
+    # Record the explicit declarations too. They are not in the function's
+    # code, so a caller hashing only body + formals + scope cannot see them
+    # change -- it reads them back through .cacheR_decl_state(). Recorded here
+    # rather than recovered from the closure's frames because these names are
+    # spread across two frames (only some are re-assigned inside this one).
+    attr(wrapper, "cacheR_decl") <- list(
+      env_vars         = env_vars,
+      depends_on_files = depends_on_files,
+      depends_on_vars  = depends_on_vars,
+      version          = version,
+      algo             = algo,
+      file_pattern     = file_pattern)
+
     return(wrapper)
 }
 
@@ -1414,6 +1432,67 @@ cacheFile <- function(cache_dir       = NULL,
     if (depth > max_depth) return(val)
     val <- target
   }
+}
+
+#' Realised state of a cacheR wrapper's explicit declarations
+#'
+#' \code{env_vars}, \code{depends_on_files}, \code{depends_on_vars} and
+#' \code{version} are declared on the wrapper rather than written in the
+#' function's code. A caller that hashes only a callee's body, formals and
+#' lexical scope therefore cannot see any of them change, and would serve a
+#' stale result after e.g. an environment variable moved.
+#'
+#' This reads those declarations off a wrapper's decorator frame and realises
+#' them exactly as the wrapper realises them for its own cache key, so a caller
+#' that folds the result into its hash invalidates precisely when the callee
+#' does. Returns \code{NULL} for a plain function or a wrapper that declares
+#' nothing, so undeclared code paths keep their previous hashes.
+#'
+#' @param w A possibly cacheR-decorated function.
+#' @keywords internal
+.cacheR_decl_state <- function(w) {
+  d <- attr(w, "cacheR_decl", exact = TRUE)
+  if (!is.list(d)) return(NULL)
+
+  env_vars  <- d$env_vars
+  dep_files <- d$depends_on_files
+  dep_vars  <- d$depends_on_vars
+  version   <- d$version
+  if (!length(env_vars) && !length(dep_files) &&
+      !length(dep_vars) && is.null(version)) return(NULL)
+
+  algo <- d$algo; if (is.null(algo)) algo <- "xxhash64"
+  fpat <- d$file_pattern
+
+  state <- list()
+  if (length(env_vars)) {
+    state$env_vars <- as.list(Sys.getenv(sort(env_vars), unset = NA))
+  }
+  if (length(dep_files)) {
+    state$depends_on_files <- vapply(sort(dep_files), function(p) {
+      h <- tryCatch(.get_path_hash(p, file_pattern = fpat, algo = algo),
+                    error = function(err) NULL)
+      if (is.null(h)) NA_character_ else h
+    }, character(1L))
+  }
+  ## Mirrors the wrapper, which hashes the NAMES rather than the values -- see
+  ## the note in cacheFile(). Diverging here would make a caller invalidate on
+  ## a change its callee ignores.
+  if (length(dep_vars)) {
+    state$depends_on_vars <- digest::digest(dep_vars, algo = algo)
+  }
+  if (!is.null(version)) state$version <- version
+  state
+}
+
+#' Attach declared state to a captured-global entry, only when there is any
+#'
+#' Keeps the hash of functions that declare nothing byte-identical to what it
+#' was before declaration tracking existed.
+#' @keywords internal
+.with_decl <- function(entry, decl) {
+  if (!is.null(decl) && length(decl)) entry$decl <- decl
+  entry
 }
 
 # -------------------------------------------------------------------------

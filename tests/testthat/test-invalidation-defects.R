@@ -1,17 +1,9 @@
 # ----------------------------------------------------------------- #
-# Regression tests for three invalidation defects.
+# Regression tests for three invalidation defects, all now fixed.
 #
-#   A  nested cached calls did not invalidate      FIXED
-#   B  dependency scan stopped at the own body     FIXED
-#   C  a declaration on an inner cached function
-#      does not reach its callers                  OPEN — tests skipped
-#
-# Run the unfixed ones with:
-#
-#     CACHER_TEST_KNOWN_DEFECTS=true Rscript -e 'devtools::test()'
-#
-# When a defect is fixed, delete its skip_known_defect() call so the test
-# becomes a permanent regression guard.
+#   A  nested cached calls did not invalidate
+#   B  dependency scan stopped at the cached function's own body
+#   C  a declaration on an inner cached function did not reach its callers
 #
 # All three were found by a systematic perturbation study: sixteen classes of
 # change (arguments, defaults, function bodies, globals, helpers at one and two
@@ -19,13 +11,6 @@
 # variables, R options, explicit dependencies) applied to a five-node pipeline,
 # scoring which nodes re-executed against which nodes needed to.
 # ----------------------------------------------------------------- #
-
-skip_known_defect <- function(id) {
-  if (!identical(Sys.getenv("CACHER_TEST_KNOWN_DEFECTS"), "true")) {
-    skip(paste0("known defect ", id,
-                " — unfixed; set CACHER_TEST_KNOWN_DEFECTS=true to run"))
-  }
-}
 
 # Build a function with srcrefs stripped — i.e. as `Rscript` parses code.
 #
@@ -245,8 +230,8 @@ test_that("an option read in the cached function's own body invalidates", {
 
 
 # ================================================================== #
-# DEFECT C (open) — a dependency DECLARED on an inner cached function does not
-#                   reach the functions that call it
+# DEFECT C (fixed) — a dependency DECLARED on an inner cached function did not
+#                    reach the functions that call it
 #
 # `env_vars`, `depends_on_files` and `version` are declarations on the wrapper,
 # not code. Since the defect-A fix a caller correctly hashes its callee's body,
@@ -258,13 +243,15 @@ test_that("an option read in the cached function's own body invalidates", {
 # invisible to it) but for explicit declarations rather than AST-discovered
 # ones, so the defect-B fix does not cover it.
 #
-# This is the one remaining silent-staleness cell in the correctness matrix
-# (class 13, environment variable).
+# This was the last silent-staleness cell in the correctness matrix (class 13,
+# environment variable).
 #
-# Fix direction: .get_scoped_env_hash() already peels cacheR wrappers via
-# .unwrap_cached(). At that point it can also read the wrapper's decorator
-# frame for env_vars / depends_on_files / version and fold their currently
-# realised values into the caller's hash.
+# Fixed by: cacheFile() records its declarations on the wrapper as a
+# `cacheR_decl` attribute, and .get_scoped_env_hash() reads them back through
+# .cacheR_decl_state() -- realising them exactly as the callee does -- before
+# unwrapping. The declarations could NOT be recovered from the closure's frames
+# instead: they are spread across two, since only some are re-assigned inside
+# the decorator body.
 # ================================================================== #
 
 # Count executions from OUTSIDE the hashed scope.
@@ -285,8 +272,6 @@ n_runs <- function(path) length(readLines(path, warn = FALSE))
 
 
 test_that("env_vars declared on a nested cached function invalidates its caller", {
-  skip_known_defect("C")
-
   cache_dir <- file.path(tempdir(), "defect_c_envvars")
   unlink(cache_dir, recursive = TRUE)
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
@@ -314,13 +299,11 @@ test_that("env_vars declared on a nested cached function invalidates its caller"
   Sys.setenv(CACHER_TEST_OFFSET = "0.5")
   q <- build()
   expect_equal(q$inner(1), 1.5)   # the declaration works on its own node
-  expect_equal(q$outer(1), 15)    # FAILS today: returns the stale 10
+  expect_equal(q$outer(1), 15)    # the regression guard: was a stale 10
 })
 
 
 test_that("depends_on_files declared on a nested cached function invalidates its caller", {
-  skip_known_defect("C")
-
   cache_dir <- file.path(tempdir(), "defect_c_depfiles")
   unlink(cache_dir, recursive = TRUE)
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
@@ -350,13 +333,11 @@ test_that("depends_on_files declared on a nested cached function invalidates its
   cache_file_state_clear()
   Sys.sleep(1.1)                  # mtime granularity
   build()$outer(1)
-  expect_equal(n_runs(log), 2L)   # FAILS today: stays at 1
+  expect_equal(n_runs(log), 2L)   # the regression guard: stayed at 1
 })
 
 
 test_that("version declared on a nested cached function invalidates its caller", {
-  skip_known_defect("C")
-
   cache_dir <- file.path(tempdir(), "defect_c_version")
   unlink(cache_dir, recursive = TRUE)
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
@@ -381,7 +362,7 @@ test_that("version declared on a nested cached function invalidates its caller",
   expect_equal(n_runs(log), 1L)   # same version: must NOT re-run
 
   build("v2")$outer(1)
-  expect_equal(n_runs(log), 2L)   # FAILS today: stays at 1
+  expect_equal(n_runs(log), 2L)   # the regression guard: stayed at 1
 })
 
 
