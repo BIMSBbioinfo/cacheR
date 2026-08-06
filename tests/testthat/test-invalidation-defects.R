@@ -1,12 +1,31 @@
 # ----------------------------------------------------------------- #
-# Regression tests for two invalidation defects, both now fixed.
+# Regression tests for three invalidation defects.
 #
-# Both were found by a systematic perturbation study: sixteen classes of change
-# (arguments, defaults, function bodies, globals, helpers at one and two hops,
-# file contents, directory membership, package versions, environment variables,
-# R options, explicit dependencies) applied to a five-node pipeline, scoring
-# which nodes re-executed against which nodes needed to.
+#   A  nested cached calls did not invalidate      FIXED
+#   B  dependency scan stopped at the own body     FIXED
+#   C  a declaration on an inner cached function
+#      does not reach its callers                  OPEN — tests skipped
+#
+# Run the unfixed ones with:
+#
+#     CACHER_TEST_KNOWN_DEFECTS=true Rscript -e 'devtools::test()'
+#
+# When a defect is fixed, delete its skip_known_defect() call so the test
+# becomes a permanent regression guard.
+#
+# All three were found by a systematic perturbation study: sixteen classes of
+# change (arguments, defaults, function bodies, globals, helpers at one and two
+# hops, file contents, directory membership, package versions, environment
+# variables, R options, explicit dependencies) applied to a five-node pipeline,
+# scoring which nodes re-executed against which nodes needed to.
 # ----------------------------------------------------------------- #
+
+skip_known_defect <- function(id) {
+  if (!identical(Sys.getenv("CACHER_TEST_KNOWN_DEFECTS"), "true")) {
+    skip(paste0("known defect ", id,
+                " — unfixed; set CACHER_TEST_KNOWN_DEFECTS=true to run"))
+  }
+}
 
 # Build a function with srcrefs stripped — i.e. as `Rscript` parses code.
 #
@@ -222,4 +241,170 @@ test_that("an option read in the cached function's own body invalidates", {
   expect_equal(cached(2), 2)
   options(cacheR.test.mult0 = 10)
   expect_equal(cached(2), 20)
+})
+
+
+# ================================================================== #
+# DEFECT C (open) — a dependency DECLARED on an inner cached function does not
+#                   reach the functions that call it
+#
+# `env_vars`, `depends_on_files` and `version` are declarations on the wrapper,
+# not code. Since the defect-A fix a caller correctly hashes its callee's body,
+# formals and lexical scope — but changing an environment variable, a declared
+# sidecar file or a version tag alters no code, so nothing the caller hashes
+# moves, and the caller serves a stale result.
+#
+# This is the same SHAPE as defect B (a dependency below the caller is
+# invisible to it) but for explicit declarations rather than AST-discovered
+# ones, so the defect-B fix does not cover it.
+#
+# This is the one remaining silent-staleness cell in the correctness matrix
+# (class 13, environment variable).
+#
+# Fix direction: .get_scoped_env_hash() already peels cacheR wrappers via
+# .unwrap_cached(). At that point it can also read the wrapper's decorator
+# frame for env_vars / depends_on_files / version and fold their currently
+# realised values into the caller's hash.
+# ================================================================== #
+
+# Count executions from OUTSIDE the hashed scope.
+#
+# The obvious instrument — a counter in the enclosing environment — cannot be
+# used: cacheR hashes the closure, so the counter's value becomes part of the
+# cache key and every increment forces a miss. The instrument would create the
+# behaviour it measures. Appending to a file named by a literal in the body is
+# inert: the literal is identical across constructions, and .find_path_specs()
+# scans for READ calls, not cat().
+exec_log <- function(tag) {
+  path <- file.path(tempdir(), paste0(tag, ".log"))
+  unlink(path)
+  file.create(path)
+  path
+}
+n_runs <- function(path) length(readLines(path, warn = FALSE))
+
+
+test_that("env_vars declared on a nested cached function invalidates its caller", {
+  skip_known_defect("C")
+
+  cache_dir <- file.path(tempdir(), "defect_c_envvars")
+  unlink(cache_dir, recursive = TRUE)
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  on.exit({
+    unlink(cache_dir, recursive = TRUE)
+    Sys.unsetenv("CACHER_TEST_OFFSET")
+  })
+
+  build <- function() {
+    env <- new.env()
+    env$inner_f <- fn('function(x) x + as.numeric(Sys.getenv("CACHER_TEST_OFFSET", unset = "0"))', env)
+    env$outer_f <- fn("function(x) inner(x) * 10", env)
+    environment(env$inner_f) <- env
+    environment(env$outer_f) <- env
+    env$inner <- cacheFile(cache_dir, env_vars = "CACHER_TEST_OFFSET") %@% env$inner_f
+    env$outer <- cacheFile(cache_dir)                                  %@% env$outer_f
+    env
+  }
+
+  Sys.setenv(CACHER_TEST_OFFSET = "0")
+  p <- build()
+  expect_equal(p$inner(1), 1)
+  expect_equal(p$outer(1), 10)
+
+  Sys.setenv(CACHER_TEST_OFFSET = "0.5")
+  q <- build()
+  expect_equal(q$inner(1), 1.5)   # the declaration works on its own node
+  expect_equal(q$outer(1), 15)    # FAILS today: returns the stale 10
+})
+
+
+test_that("depends_on_files declared on a nested cached function invalidates its caller", {
+  skip_known_defect("C")
+
+  cache_dir <- file.path(tempdir(), "defect_c_depfiles")
+  unlink(cache_dir, recursive = TRUE)
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  sidecar <- file.path(tempdir(), "defect_c_sidecar.txt")
+  writeLines("A", sidecar)
+  log <- exec_log("defect_c_depfiles")
+  on.exit(unlink(c(cache_dir, sidecar, log), recursive = TRUE))
+
+  build <- function() {
+    env <- new.env()
+    env$inner_f <- fn("function(x) x + 1", env)
+    env$outer_f <- fn(sprintf('function(x) { cat("r\\n", file = "%s", append = TRUE); inner(x) * 10 }',
+                              log), env)
+    environment(env$inner_f) <- env
+    environment(env$outer_f) <- env
+    env$inner <- cacheFile(cache_dir, depends_on_files = sidecar) %@% env$inner_f
+    env$outer <- cacheFile(cache_dir)                             %@% env$outer_f
+    env
+  }
+
+  build()$outer(1)
+  expect_equal(n_runs(log), 1L)
+  build()$outer(1)
+  expect_equal(n_runs(log), 1L)   # nothing changed: must NOT re-run
+
+  writeLines("B", sidecar)
+  cache_file_state_clear()
+  Sys.sleep(1.1)                  # mtime granularity
+  build()$outer(1)
+  expect_equal(n_runs(log), 2L)   # FAILS today: stays at 1
+})
+
+
+test_that("version declared on a nested cached function invalidates its caller", {
+  skip_known_defect("C")
+
+  cache_dir <- file.path(tempdir(), "defect_c_version")
+  unlink(cache_dir, recursive = TRUE)
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  log <- exec_log("defect_c_version")
+  on.exit(unlink(c(cache_dir, log), recursive = TRUE))
+
+  build <- function(tag) {
+    env <- new.env()
+    env$inner_f <- fn("function(x) x + 1", env)
+    env$outer_f <- fn(sprintf('function(x) { cat("r\\n", file = "%s", append = TRUE); inner(x) * 10 }',
+                              log), env)
+    environment(env$inner_f) <- env
+    environment(env$outer_f) <- env
+    env$inner <- cacheFile(cache_dir, version = tag) %@% env$inner_f
+    env$outer <- cacheFile(cache_dir)                %@% env$outer_f
+    env
+  }
+
+  build("v1")$outer(1)
+  expect_equal(n_runs(log), 1L)
+  build("v1")$outer(1)
+  expect_equal(n_runs(log), 1L)   # same version: must NOT re-run
+
+  build("v2")$outer(1)
+  expect_equal(n_runs(log), 2L)   # FAILS today: stays at 1
+})
+
+
+test_that("a declaration on the cached function itself invalidates it", {
+  # Control for the three above: the depth-0 case, which WORKS. Deliberately
+  # not skipped — if it ever breaks, declarations have stopped working
+  # outright rather than merely failing to propagate to callers.
+  cache_dir <- file.path(tempdir(), "defect_c_depth0")
+  unlink(cache_dir, recursive = TRUE)
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  on.exit({
+    unlink(cache_dir, recursive = TRUE)
+    Sys.unsetenv("CACHER_TEST_OFFSET0")
+  })
+
+  build <- function() {
+    f <- fn('function(x) x + as.numeric(Sys.getenv("CACHER_TEST_OFFSET0", unset = "0"))',
+            new.env())
+    cacheFile(cache_dir, env_vars = "CACHER_TEST_OFFSET0") %@% f
+  }
+
+  Sys.setenv(CACHER_TEST_OFFSET0 = "0")
+  expect_equal(build()(1), 1)
+  Sys.setenv(CACHER_TEST_OFFSET0 = "0.5")
+  expect_equal(build()(1), 1.5)
 })
