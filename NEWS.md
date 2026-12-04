@@ -1,3 +1,40 @@
+# cacheR (development version)
+
+## New features
+
+* **Exact file hashing (opt-in).** `options(cacheR.file_hash = "exact")` or env
+  `CACHER_FILE_HASH=exact` makes every file-dependency hash a full SHA-256 of the
+  bytes instead of the default block-sampled hash, so an edit anywhere in a large
+  file invalidates the cache. Directories hash as SHA-256 of sorted
+  `relpath<TAB>sha256` lines (dot-names skipped); symlinks followed with a loop guard, broken links skipped). The spec (`inst/HASH_SPEC.md`)
+  is identical in cachepy and prov, with shared test vectors, so the same file
+  hashes the same in R and Python. Results are cached persistently in SQLite when
+  RSQLite is installed (`CACHER_HASH_CACHE`, `off` to disable). New exported
+  helpers: `exact_file_hash()`, `exact_path_hash()`. The default stays
+  `"probabilistic"`; existing caches are unaffected unless you switch modes.
+
+* **Sampled hash v1 with a stated guarantee (changes the default hash).**
+  The probabilistic file hash now samples k = ceil(ln(eps)/ln(1-frac))
+  stratified 64 KB blocks plus the first and last block, and includes the
+  file size in the digest. Guarantees: any size change is detected; a change
+  touching >= `frac` of blocks is missed with probability <= `eps`
+  (defaults 1e-6 and 1 %, k = 1375, ~86 MiB read; files up to that size are
+  hashed in full). Tune with options `cacheR.sample_eps` / `cacheR.sample_frac`
+  or env `CACHER_SAMPLE_EPS` / `CACHER_SAMPLE_FRAC`; see `sample_blocks()`.
+  Positions depend only on file size, so copies hash identically at any path
+  (previously the path seeded the sampler). The algorithm is SHA-256 and the
+  spec is shared with cachepy, so R and Python agree.
+  **Every cache entry with a file dependency misses once after upgrading**
+  (small files were xxhash64, now SHA-256), and more bytes are read per large
+  file (~86 MiB vs 448 KiB), so the speed benchmarks need re-running.
+
+## Bug fixes
+
+* `.fast_file_hash()` returned a constant placeholder for directories, so
+  `cacheTree_changed_files()` always reported a `track_file()`-ed directory as
+  changed. Directories now hash their contents. Cache keys for directory
+  arguments were already content-based and are unchanged.
+
 # cacheR 1.1.0
 
 ## Bug fixes (correctness)

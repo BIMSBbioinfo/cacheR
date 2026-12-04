@@ -549,55 +549,94 @@ track_file <- function(path, cache_dir = NULL) {
 # 3. Hashing Helpers
 # -------------------------------------------------------------------------
 
-#' Probabilistic File Hashing
+#' Number of sample blocks for the sampled file hash
+#'
+#' Smallest k with (1 - frac)^k <= eps: a change touching at least `frac` of a
+#' file's 64 KB blocks is missed with probability at most `eps`.
+#' Defaults: option `cacheR.sample_eps` / env `CACHER_SAMPLE_EPS` (1e-6) and
+#' option `cacheR.sample_frac` / env `CACHER_SAMPLE_FRAC` (0.01), giving k = 1375.
+#' @param eps Maximum miss probability.
+#' @param frac Minimum fraction of blocks changed.
+#' @return Integer k.
+#' @export
+sample_blocks <- function(eps = NULL, frac = NULL) {
+  num <- function(opt, env, def) {
+    v <- getOption(opt, NULL)
+    if (is.null(v)) { e <- Sys.getenv(env, ""); v <- if (nzchar(e)) as.numeric(e) else def }
+    as.numeric(v)
+  }
+  eps  <- if (is.null(eps))  num("cacheR.sample_eps",  "CACHER_SAMPLE_EPS",  1e-6) else eps
+  frac <- if (is.null(frac)) num("cacheR.sample_frac", "CACHER_SAMPLE_FRAC", 0.01) else frac
+  if (!(is.finite(eps) && eps > 0 && eps < 1 && is.finite(frac) && frac > 0 && frac <= 1))
+    stop("sampling needs 0 < eps < 1 and 0 < frac <= 1 (got eps=", eps, ", frac=", frac, ")",
+         call. = FALSE)
+  if (frac == 1) return(1L)
+  as.integer(ceiling(round(log(eps) / log1p(-frac), 9)))
+}
+
+.SAMPLE_BLOCK <- 65536
+
+.sample_offsets <- function(size, k, block = .SAMPLE_BLOCK) {
+  stratum <- size / k
+  u <- vapply(seq_len(k) - 1L, function(i) {
+    strtoi(substr(digest::digest(sprintf("%.0f:%d", size, i), algo = "sha256",
+                                 serialize = FALSE), 1, 7), base = 16L) / 268435456
+  }, numeric(1))
+  i <- seq_len(k) - 1
+  c(0, floor(i * size / k + u * (stratum - block)), size - block)
+}
+
+#' Sampled File Hash (spec: inst/HASH_SPEC.md, identical in cachepy)
+#'
+#' Files <= (k+2) * 64 KB are hashed in full (equal to `exact_file_hash()`).
+#' Larger files: SHA-256 of "cacheR-sample-v1\n<size>\n<k>\n" followed by the
+#' first block, one 64 KB block per size/k stratum and the last block. Positions
+#' depend only on size, so identical bytes hash identically at any path.
+#' Any size change is detected; a change touching >= frac of blocks is missed
+#' with probability <= eps. `block_size`, `algo` and `full_hash_limit` are
+#' kept for compatibility and ignored; `n_blocks` overrides k.
 #' @keywords internal
-.probabilistic_file_hash <- function(path, block_size = 64 * 1024, n_blocks = 5,
-                                      algo = "xxhash64", full_hash_limit = 5 * 1024 * 1024) {
+.probabilistic_file_hash <- function(path, block_size = NULL, n_blocks = NULL, algo = NULL,
+                                     full_hash_limit = NULL, eps = NULL, frac = NULL) {
   path <- normalizePath(path, mustWork = FALSE)
   if (!file.exists(path) || dir.exists(path)) return(NA_character_)
-
-  info <- file.info(path)
-  size <- info$size
+  size <- file.info(path)$size
   if (is.na(size)) return(NA_character_)
+  k <- if (!is.null(n_blocks)) as.integer(n_blocks) else sample_blocks(eps, frac)
+  B <- .SAMPLE_BLOCK
+  if (size <= (k + 2) * B) return(digest::digest(file = path, algo = "sha256"))
 
   con <- tryCatch(file(path, "rb"), error = function(e) NULL)
   if (is.null(con)) return(NA_character_)
   on.exit(close(con), add = TRUE)
-
-  # Full hash for small-to-medium files
-  if (size <= full_hash_limit) {
-    bytes <- readBin(con, "raw", size)
-    return(digest::digest(bytes, algo = algo))
+  offs <- .sample_offsets(size, k, B)
+  blocks <- vector("list", length(offs) + 1L)
+  blocks[[1]] <- charToRaw(sprintf("cacheR-sample-v1\n%.0f\n%d\n", size, k))
+  for (j in seq_along(offs)) {
+    seek(con, offs[j], "start")
+    blocks[[j + 1L]] <- readBin(con, "raw", B)
   }
-
-  # Probabilistic hash for large files
-  blocks <- list()
-  blocks[[1]] <- readBin(con, "raw", block_size)
-
-  max_offset <- max(size - block_size, 1)
-  seed_int <- strtoi(substring(digest::digest(paste0(path, size), algo = "crc32"), 1, 7), base = 16L)
-  for (i in seq_len(n_blocks)) {
-    offset <- (seed_int * i) %% max_offset + 1L
-    seek(con, offset, "start")
-    blocks[[length(blocks) + 1L]] <- readBin(con, "raw", block_size)
-  }
-  seek(con, max(size - block_size, 0), "start")
-  blocks[[length(blocks) + 1L]] <- readBin(con, "raw", block_size)
-
-  bytes <- do.call(c, blocks)
-  digest::digest(bytes, algo = algo)
+  digest::digest(do.call(c, blocks), algo = "sha256", serialize = FALSE)
 }
 
 #' Fast File Hash
 #' @keywords internal
 .fast_file_hash <- function(path, algo = "xxhash64") {
+  if (.file_hash_mode() == "exact") return(exact_path_hash(path))
   path <- normalizePath(path, mustWork = FALSE, winslash = "/")
-  if (dir.exists(path)) return(digest::digest("directory_placeholder", algo=algo))
+  # Directories hash their contents (previously a constant placeholder, so
+  # cacheTree_changed_files() reported tracked directories as always changed).
+  if (dir.exists(path)) {
+    files <- .spec_list_files(path)
+    hashes <- vapply(file.path(path, files), .fast_file_hash, character(1L), algo = algo)
+    txt <- if (length(files)) paste0(files, "\t", hashes, "\n", collapse = "") else ""
+    return(digest::digest(enc2utf8(txt), algo = "sha256", serialize = FALSE))
+  }
   
   info <- file.info(path)
   if (is.na(info$size)) return(NA_character_)
   
-  fp <- paste(info$size, unclass(info$mtime), sep = "|")
+  fp <- paste(info$size, unclass(info$mtime), sample_blocks(), sep = "|")
   prev <- tryCatch(get(path, envir = .file_state_cache), error = function(e) NULL)
   
   if (!is.null(prev) && identical(prev$fp, fp)) return(prev$hash)
@@ -611,6 +650,124 @@ track_file <- function(path, cache_dir = NULL) {
 
   assign(path, list(fp = fp, hash = h), envir = .file_state_cache)
   h
+}
+
+# ---------------------------------------------------------------------------
+# Exact hashing (opt-in). Spec: inst/HASH_SPEC.md — identical to cachepy and prov.
+# ---------------------------------------------------------------------------
+
+.exact_cache_env <- new.env(parent = emptyenv())
+
+# Regular files below `root` per HASH_SPEC.md: dot-names skipped, symlinks followed, a directory
+# resolving to itself or an ancestor in the current walk is not entered, broken links and
+# non-regular files skipped. Returns relative paths sorted bytewise.
+.spec_list_files <- function(root) {
+  out <- character()
+  walk <- function(d, rel, ancestors) {
+    names <- tryCatch(list.files(d, all.files = FALSE, no.. = TRUE), error = function(e) character())
+    for (nm in names) {
+      if (startsWith(nm, ".")) next
+      full <- file.path(d, nm)
+      r <- if (nzchar(rel)) paste0(rel, "/", nm) else nm
+      if (dir.exists(full)) {
+        real <- normalizePath(full, mustWork = FALSE)
+        if (!real %in% ancestors) walk(full, r, c(ancestors, real))
+      } else if (file_test("-f", full)) {
+        out <<- c(out, r)
+      }
+    }
+  }
+  walk(root, "", normalizePath(root, mustWork = FALSE))
+  sort(out, method = "radix")
+}
+
+.file_hash_mode <- function() {
+  mode <- getOption("cacheR.file_hash", NULL)
+  if (is.null(mode)) mode <- tolower(trimws(Sys.getenv("CACHER_FILE_HASH", "")))
+  if (!nzchar(mode)) mode <- "probabilistic"
+  if (!mode %in% c("probabilistic", "exact"))
+    stop("cacheR.file_hash / CACHER_FILE_HASH must be 'probabilistic' or 'exact', not '", mode, "'",
+         call. = FALSE)
+  mode
+}
+
+.exact_cache_con <- function() {
+  if (exists("con", envir = .exact_cache_env, inherits = FALSE)) return(get("con", envir = .exact_cache_env))
+  con <- FALSE
+  loc <- Sys.getenv("CACHER_HASH_CACHE", "")
+  if (!identical(tolower(loc), "off") && requireNamespace("RSQLite", quietly = TRUE) &&
+      requireNamespace("DBI", quietly = TRUE)) {
+    if (!nzchar(loc)) {
+      base <- Sys.getenv("XDG_CACHE_HOME", "")
+      if (!nzchar(base)) base <- file.path(path.expand("~"), ".cache")
+      loc <- file.path(base, "cacheR", "exact_hashes.sqlite")
+    }
+    con <- tryCatch({
+      dir.create(dirname(loc), recursive = TRUE, showWarnings = FALSE)
+      c0 <- DBI::dbConnect(RSQLite::SQLite(), loc)
+      DBI::dbExecute(c0, "PRAGMA busy_timeout = 30000")
+      DBI::dbExecute(c0, paste("CREATE TABLE IF NOT EXISTS files_r (path TEXT PRIMARY KEY,",
+                               "size REAL, mtime TEXT, ctime TEXT, sha256 TEXT)"))
+      c0
+    }, error = function(e) FALSE)
+  }
+  assign("con", con, envir = .exact_cache_env)
+  con
+}
+
+#' Exact SHA-256 of a file
+#'
+#' Full SHA-256 of the file's bytes, identical to `sha256sum` and to
+#' `cachepy.exact_file_hash()`. Results are cached persistently (if RSQLite is
+#' installed) keyed on real path, size, mtime and ctime; see `inst/HASH_SPEC.md`.
+#' @param path File path.
+#' @param use_cache Use the persistent hash cache.
+#' @return Lowercase hex digest, or `NA` if the file does not exist.
+#' @export
+exact_file_hash <- function(path, use_cache = TRUE) {
+  p <- normalizePath(path, mustWork = FALSE, winslash = "/")
+  info <- file.info(p)
+  if (is.na(info$size) || isTRUE(info$isdir)) return(NA_character_)
+  key_m <- sprintf("%.6f", as.numeric(info$mtime))
+  key_c <- sprintf("%.6f", as.numeric(info$ctime))
+  con <- if (use_cache) .exact_cache_con() else FALSE
+  if (!isFALSE(con)) {
+    row <- tryCatch(DBI::dbGetQuery(con, "SELECT size, mtime, ctime, sha256 FROM files_r WHERE path = ?",
+                                    params = list(p)), error = function(e) NULL)
+    if (!is.null(row) && nrow(row) == 1 && row$size == info$size &&
+        row$mtime == key_m && row$ctime == key_c) return(row$sha256)
+  }
+  h <- digest::digest(file = p, algo = "sha256")
+  if (!isFALSE(con)) {
+    tryCatch(DBI::dbExecute(con, "INSERT OR REPLACE INTO files_r VALUES (?, ?, ?, ?, ?)",
+                            params = list(p, as.numeric(info$size), key_m, key_c, h)),
+             error = function(e) NULL)
+  }
+  h
+}
+
+#' Exact hash of a file or directory
+#'
+#' Files: SHA-256 of the bytes. Directories: SHA-256 of the sorted
+#' `relpath<TAB>sha256<LF>` lines of all files below it, skipping dot-names.
+#' Identical to `cachepy.exact_path_hash()` and `prov`; see `inst/HASH_SPEC.md`.
+#' Select it for all cache keys with `options(cacheR.file_hash = "exact")` or
+#' env `CACHER_FILE_HASH=exact` (default `"probabilistic"`).
+#' @param path File or directory path.
+#' @param use_cache Use the persistent hash cache.
+#' @return Lowercase hex digest, or `NA` if the path does not exist.
+#' @export
+exact_path_hash <- function(path, use_cache = TRUE) {
+  p <- normalizePath(path, mustWork = FALSE, winslash = "/")
+  if (dir.exists(p)) {
+    files <- .spec_list_files(p)
+    hashes <- vapply(file.path(p, files), exact_file_hash, character(1L), use_cache = use_cache)
+    txt <- paste0(files, "\t", hashes, "\n", collapse = "")
+    if (!length(files)) txt <- ""
+    return(digest::digest(enc2utf8(txt), algo = "sha256", serialize = FALSE))
+  }
+  if (file.exists(p)) return(exact_file_hash(p, use_cache = use_cache))
+  NA_character_
 }
 
 #' Get Connection Path

@@ -2,17 +2,25 @@
 % Please edit documentation in R/cacheFile.R
 \name{.probabilistic_file_hash}
 \alias{.probabilistic_file_hash}
-\title{Probabilistic File Hashing}
+\title{Sampled File Hash (spec: inst/HASH_SPEC.md, identical in cachepy)}
 \usage{
 .probabilistic_file_hash(
   path,
-  block_size = 64 * 1024,
-  n_blocks = 5,
-  algo = "xxhash64",
-  full_hash_limit = 5 * 1024 * 1024
+  block_size = NULL,
+  n_blocks = NULL,
+  algo = NULL,
+  full_hash_limit = NULL,
+  eps = NULL,
+  frac = NULL
 )
 }
 \description{
-Probabilistic File Hashing
+Files <= (k+2) * 64 KB are hashed in full (equal to \code{exact_file_hash()}).
+Larger files: SHA-256 of "cacheR-sample-v1\n\if{html}{\out{<size>}}\n\if{html}{\out{<k>}}\n" followed by the
+first block, one 64 KB block per size/k stratum and the last block. Positions
+depend only on size, so identical bytes hash identically at any path.
+Any size change is detected; a change touching >= frac of blocks is missed
+with probability <= eps. \code{block_size}, \code{algo} and \code{full_hash_limit} are
+kept for compatibility and ignored; \code{n_blocks} overrides k.
 }
 \keyword{internal}

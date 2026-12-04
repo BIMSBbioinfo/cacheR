@@ -771,14 +771,14 @@ test_that("mid-file change detected in medium file under full hash threshold (Is
   expect_false(identical(hash1, hash2))
 })
 
-test_that("seed produces diverse offsets for different paths (Issue #14)", {
-  # Two different paths with the same file size should get different sampling offsets
-  size <- 100 * 1024 * 1024  # hypothetical 100MB
-
-  seed1 <- strtoi(substring(digest::digest(paste0("/path/a.bin", size), algo = "crc32"), 1, 7), base = 16L)
-  seed2 <- strtoi(substring(digest::digest(paste0("/path/b.bin", size), algo = "crc32"), 1, 7), base = 16L)
-
-  expect_false(seed1 == seed2)
+test_that("sampled hash is path-independent: copies hash identically (Issue #14 follow-up)", {
+  # Sampling positions depend only on file size (HASH_SPEC.md), so a copied file
+  # keeps its hash. (Issue #14 fixed a weak seed; the seed is now sha256(size:i).)
+  withr::local_options(cacheR.sample_eps = 0.01, cacheR.sample_frac = 0.5)
+  a <- tempfile(fileext = ".bin"); b <- tempfile(fileext = ".other")
+  writeBin(rep(as.raw(0:250), length.out = 3 * 1024 * 1024), a)
+  file.copy(a, b)
+  expect_identical(.probabilistic_file_hash(a), .probabilistic_file_hash(b))
 })
 
 test_that("full hash threshold boundary works correctly (Issue #14)", {
